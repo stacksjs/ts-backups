@@ -10,12 +10,74 @@ import { encryptBackupFile } from '../encryption'
 
 const logger = new Logger('ts-backups:s3')
 
+export interface ResolvedS3Credentials {
+  accessKeyId: string
+  secretAccessKey: string
+  sessionToken?: string
+}
+
+let cachedImdsCreds: { creds: ResolvedS3Credentials, expiresAt: number } | undefined
+
+/**
+ * Fetch temporary IAM role credentials from EC2 IMDSv2. Cached until 5 minutes
+ * before expiration so multi-database backup runs issue only one metadata call.
+ */
+export async function resolveImdsCredentials(baseUrl = 'http://169.254.169.254'): Promise<ResolvedS3Credentials> {
+  if (cachedImdsCreds && cachedImdsCreds.expiresAt - Date.now() > 300_000)
+    return cachedImdsCreds.creds
+
+  const tokenRes = await fetch(`${baseUrl}/latest/api/token`, {
+    method: 'PUT',
+    headers: { 'X-aws-ec2-metadata-token-ttl-seconds': '21600' },
+    signal: AbortSignal.timeout(1500),
+  })
+  if (!tokenRes.ok)
+    throw new Error(`IMDSv2 token request failed with HTTP ${tokenRes.status}`)
+  const token = (await tokenRes.text()).trim()
+  const headers = { 'X-aws-ec2-metadata-token': token }
+
+  const roleRes = await fetch(`${baseUrl}/latest/meta-data/iam/security-credentials/`, {
+    headers,
+    signal: AbortSignal.timeout(1500),
+  })
+  if (!roleRes.ok)
+    throw new Error(`IMDSv2 role lookup failed with HTTP ${roleRes.status}`)
+  const role = (await roleRes.text()).trim().split('\n')[0]?.trim()
+  if (!role)
+    throw new Error('IMDSv2 returned no IAM role attached to this instance')
+
+  const credRes = await fetch(`${baseUrl}/latest/meta-data/iam/security-credentials/${encodeURIComponent(role)}`, {
+    headers,
+    signal: AbortSignal.timeout(1500),
+  })
+  if (!credRes.ok)
+    throw new Error(`IMDSv2 credential fetch failed with HTTP ${credRes.status}`)
+  const payload = await credRes.json() as { AccessKeyId?: string, SecretAccessKey?: string, Token?: string, Expiration?: string }
+  if (!payload.AccessKeyId || !payload.SecretAccessKey)
+    throw new Error('IMDSv2 returned incomplete IAM credentials')
+
+  const creds: ResolvedS3Credentials = {
+    accessKeyId: payload.AccessKeyId,
+    secretAccessKey: payload.SecretAccessKey,
+    ...(payload.Token ? { sessionToken: payload.Token } : {}),
+  }
+  const expiresAt = payload.Expiration ? Date.parse(payload.Expiration) : Date.now() + 900_000
+  cachedImdsCreds = { creds, expiresAt: Number.isFinite(expiresAt) ? expiresAt : Date.now() + 900_000 }
+  return creds
+}
+
+export function clearImdsCredentialsCache(): void {
+  cachedImdsCreds = undefined
+}
+
 function hasCredentials(dest: S3Destination): boolean {
   // Bun's S3Client reads AWS_ACCESS_KEY_ID/SECRET (and S3_* aliases) from
   // env; we only need to know whether *some* credential source exists so an
   // optional destination can skip cleanly instead of throwing.
   if (dest.credentials)
     return Boolean(dest.credentials.accessKeyId && dest.credentials.secretAccessKey)
+  if (dest.useInstanceProfile)
+    return true
   return Boolean(
     process.env.AWS_ACCESS_KEY_ID
     || process.env.S3_ACCESS_KEY_ID
@@ -42,13 +104,18 @@ function keyPrefix(dest: S3Destination): string {
  * The client for one destination. Its own credentials when it names them,
  * so a second provider is never handed the environment's AWS keys.
  */
-export function s3ClientFor(dest: S3Destination): S3Client {
+export function s3ClientFor(dest: S3Destination, overrideCredentials?: ResolvedS3Credentials): S3Client {
+  const creds = overrideCredentials ?? dest.credentials
   return new S3Client({
     bucket: dest.bucket,
     region: region(dest),
     endpoint: dest.endpoint,
-    ...(dest.credentials
-      ? { accessKeyId: dest.credentials.accessKeyId, secretAccessKey: dest.credentials.secretAccessKey }
+    ...(creds
+      ? {
+          accessKeyId: creds.accessKeyId,
+          secretAccessKey: creds.secretAccessKey,
+          ...(creds.sessionToken ? { sessionToken: creds.sessionToken } : {}),
+        }
       : {}),
   })
 }
@@ -118,7 +185,8 @@ export async function uploadToS3(
     if (verbose)
       logger.warn(`☁️  Uploading ${basename(localFile)} → ${target}`)
 
-    const client = s3ClientFor(dest)
+    const imdsCreds = (!dest.credentials && dest.useInstanceProfile) ? await resolveImdsCredentials() : undefined
+    const client = s3ClientFor(dest, imdsCreds)
 
     // A BunFile, not its bytes: Bun streams it up in parts, so a backup the
     // size of the database never has to fit in the memory of the box taking

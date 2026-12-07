@@ -124,6 +124,21 @@ export class BackupManager {
     // pruned out from under the upload.
     const uploads = await this.uploadBackups(results, outputPath)
 
+    // Optionally remove local snapshots once every configured upload for that
+    // file succeeded and verified its remote byte length.
+    if (this.config.cleanupLocalAfterUpload && uploads.length > 0) {
+      for (const result of results) {
+        if (!result.success || !result.filename)
+          continue
+        const fileUploads = uploads.filter(u => u.filename === result.filename)
+        const anyUploaded = fileUploads.some(u => u.success && !u.skipped)
+        const allOk = fileUploads.length > 0 && fileUploads.every(u => u.success)
+        if (anyUploaded && allOk) {
+          await unlink(join(outputPath, result.filename)).catch(() => {})
+        }
+      }
+    }
+
     // Clean up old backups if retention policy is configured
     if (this.config.retention) {
       await this.cleanupOldBackups(outputPath)
@@ -257,6 +272,8 @@ export class BackupManager {
           = file.endsWith('.sql')
             || ARCHIVE_EXTENSIONS.some(ext => file.endsWith(ext))
             || file.endsWith('.gz')
+            || file.endsWith('.zst')
+            || file.endsWith('.sqlite')
             || file.includes('_backup')
             || file.includes('backup_')
             || /\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}/.test(file) // timestamp pattern
@@ -394,6 +411,6 @@ export { backupDirectory } from './directory'
 export { backupFile } from './file'
 export { backupMySQL } from './mysql'
 export { backupPostgreSQL } from './postgresql'
-export { pruneS3, s3ClientFor, uploadToS3 } from './s3'
+export { clearImdsCredentialsCache, pruneS3, resolveImdsCredentials, s3ClientFor, uploadToS3 } from './s3'
 // Export individual backup functions for direct use
 export { backupSQLite } from './sqlite'

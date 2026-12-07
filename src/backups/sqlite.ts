@@ -22,8 +22,8 @@ async function backupSQLiteFile(
   startTime: number,
 ): Promise<BackupResult> {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const filename = `${config.filename || config.name}_${timestamp}.sqlite`
-  const outputFile = join(outputPath, filename)
+  let filename = `${config.filename || config.name}_${timestamp}.sqlite`
+  let outputFile = join(outputPath, filename)
 
   try {
     if (config.verbose) {
@@ -49,6 +49,31 @@ async function backupSQLiteFile(
       db.close()
     }
 
+    if (config.verify) {
+      const checkDb = new Database(outputFile, { readonly: true })
+      try {
+        const row = checkDb.query('PRAGMA quick_check').get() as Record<string, unknown> | null
+        const verdict = row ? Object.values(row)[0] : undefined
+        if (verdict !== 'ok')
+          throw new Error(`SQLite integrity check failed: ${String(verdict)}`)
+      }
+      finally {
+        checkDb.close()
+      }
+    }
+
+    if (config.compress) {
+      const useZstd = config.compression === 'zstd'
+      const cmd = useZstd ? ['zstd', '-T0', '-3', '--rm', '-f', '-q', outputFile] : ['gzip', '-f', outputFile]
+      const proc = Bun.spawn(cmd, { stdout: 'ignore', stderr: 'pipe' })
+      const stderr = await new Response(proc.stderr).text()
+      if (await proc.exited !== 0)
+        throw new Error(`SQLite backup compression failed: ${stderr.trim()}`)
+      const ext = useZstd ? '.zst' : '.gz'
+      outputFile += ext
+      filename += ext
+    }
+
     const duration = performance.now() - startTime
     const stats = await Bun.file(outputFile).stat()
 
@@ -67,6 +92,8 @@ async function backupSQLiteFile(
     }
   }
   catch (error) {
+    if (existsSync(outputFile))
+      await unlink(outputFile).catch(() => {})
     const duration = performance.now() - startTime
     const message = error instanceof Error ? error.message : String(error)
 

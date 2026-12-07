@@ -38,9 +38,11 @@ export async function backupPostgreSQL(config: PostgreSQLConfig, outputPath: str
     }
     finally { await output.close() }
     if (config.compress) {
-      const compression = Bun.spawn(['gzip', '-f', file], { stdout: 'ignore', stderr: 'pipe' })
+      const useZstd = config.compression === 'zstd'
+      const cmd = useZstd ? ['zstd', '-T0', '-3', '--rm', '-f', '-q', file] : ['gzip', '-f', file]
+      const compression = Bun.spawn(cmd, { stdout: 'ignore', stderr: 'pipe' })
       if (await compression.exited !== 0) throw new Error('PostgreSQL backup compression failed')
-      file += '.gz'
+      file += useZstd ? '.zst' : '.gz'
     }
     return { name: config.name, type: BackupType.POSTGRESQL, filename: basename(file), size: Bun.file(file).size, duration: performance.now() - start, success: true }
   }

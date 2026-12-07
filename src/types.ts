@@ -14,6 +14,12 @@ export interface BackupConfig {
   retention?: RetentionConfig
   /** Off-machine destinations every produced backup is uploaded to. */
   destinations?: BackupDestination[]
+  /**
+   * Delete each local snapshot after all configured off-machine uploads for
+   * that file succeed and pass size verification. Useful on hosts with large
+   * multi-GB databases where S3 is the durable store.
+   */
+  cleanupLocalAfterUpload?: boolean
 }
 
 export interface RetentionConfig {
@@ -49,7 +55,14 @@ export interface S3Destination {
   credentials?: {
     accessKeyId: string
     secretAccessKey: string
+    sessionToken?: string
   }
+  /**
+   * Resolve temporary AWS credentials from the EC2 instance metadata service
+   * (IMDSv2) when static credentials are not set. Keeps EC2 hosts free of
+   * long-lived AWS keys on disk.
+   */
+  useInstanceProfile?: boolean
   /**
    * Days to keep uploads under this prefix. After each upload, objects under
    * the prefix whose last-modified is older than this are deleted, so the
@@ -76,6 +89,8 @@ export interface BaseDbConfig {
   verbose?: boolean
   /** Whether to compress the backup */
   compress?: boolean
+  /** Compression algorithm when `compress` is true (default: 'gzip') */
+  compression?: 'gzip' | 'zstd'
   /** Custom output filename (without extension) */
   filename?: string
 }
@@ -89,6 +104,8 @@ export interface FileConfig {
   verbose?: boolean
   /** Whether to compress the backup */
   compress?: boolean
+  /** Compression algorithm when `compress` is true (default: 'gzip') */
+  compression?: 'gzip' | 'zstd'
   /** Custom output filename (without extension) */
   filename?: string
   /** Whether to preserve file permissions and timestamps */
@@ -130,6 +147,11 @@ export interface SQLiteConfig extends BaseDbConfig {
    * back rather than replaying a script.
    */
   mode?: 'sql' | 'file'
+  /**
+   * Run `PRAGMA quick_check` on the binary snapshot after `VACUUM INTO` in
+   * `file` mode, failing closed and deleting the snapshot if corrupt.
+   */
+  verify?: boolean
 }
 
 export interface PostgreSQLConfig extends BaseDbConfig {
