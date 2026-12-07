@@ -1,3 +1,21 @@
+[Compare changes](https://github.com/stacksjs/ts-backups/compare/v0.1.7...v0.1.8)
+
+## 🚀 Features
+
+- **restore**: scan snapshots and archive entries before write ([ac49690](https://github.com/stacksjs/ts-backups/commit/ac49690)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🤖 Continuous Integration
+
+- name the Pantry publish token PANTRY_TOKEN ([817ca9e](https://github.com/stacksjs/ts-backups/commit/817ca9e)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🧹 Chores
+
+- release v0.1.8 ([6c956f7](https://github.com/stacksjs/ts-backups/commit/6c956f7)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-backups/compare/v0.1.6...v0.1.7)
 
 ## 🐛 Bug Fixes
