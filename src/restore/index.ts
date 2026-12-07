@@ -3,6 +3,9 @@ import type {
   FileConfig,
   RestoreOptions,
   RestoreResult,
+  RestoreScanFinding,
+  RestoreScanPolicy,
+  RestoreScanSummary,
   RestoreSummary,
 } from '../types'
 import { Buffer } from 'node:buffer'
@@ -12,6 +15,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { gunzipSync } from 'node:zlib'
 import { BackupType } from '../types'
 import { ARCHIVE_EXTENSION } from '../constants'
+
+export { createZavScanner } from './scanner'
+export type { ZavEngineLike } from './scanner'
 
 /** A single file entry decoded from a directory archive. */
 interface ArchiveEntry {
@@ -55,6 +61,10 @@ export class RestoreManager {
     return this.options.verbose ?? this.config.verbose
   }
 
+  private get scanPolicy(): RestoreScanPolicy {
+    return this.options.scanPolicy ?? 'abort'
+  }
+
   async restore(): Promise<RestoreSummary> {
     const startTime = performance.now()
     const outputPath = this.config.outputPath || './backups'
@@ -66,14 +76,17 @@ export class RestoreManager {
 
     const results: RestoreResult[] = []
 
-    // Files & directories — the data we can safely restore.
+    // Files & directories - the data we can safely restore.
     const fileTargets = this.options.only
       ? this.config.files.filter(f => this.options.only!.includes(f.name))
       : this.config.files
 
     for (const fileConfig of fileTargets) {
       try {
-        results.push(await this.restoreFile(fileConfig, outputPath))
+        const result = await this.restoreFile(fileConfig, outputPath)
+        results.push(result)
+        if (!result.success && result.scan && result.scan.refused > 0 && this.scanPolicy === 'abort')
+          break
       }
       catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -91,7 +104,7 @@ export class RestoreManager {
       }
     }
 
-    // Databases — report as skipped with guidance.
+    // Databases - report as skipped with guidance.
     const dbTargets = this.options.only
       ? this.config.databases.filter(d => this.options.only!.includes(d.name))
       : this.config.databases
@@ -106,10 +119,25 @@ export class RestoreManager {
         duration: 0,
         success: false,
         skipped: true,
-        error: 'Database restore is manual — load the dump with the database\'s native client.',
+        error: 'Database restore is manual - load the dump with the database\'s native client.',
       })
-      this.logger.info(`⏭️  Skipping database '${db.name}' — restore manually with its native client.`)
+      this.logger.info(`⏭️  Skipping database '${db.name}' - restore manually with its native client.`)
     }
+
+    const scanSummary: RestoreScanSummary | undefined = this.options.scanner
+      ? results.reduce<RestoreScanSummary>(
+          (acc, r) => {
+            if (r.scan) {
+              acc.scanned += r.scan.scanned
+              acc.clean += r.scan.clean
+              acc.refused += r.scan.refused
+              acc.refusedEntries.push(...r.scan.refusedEntries)
+            }
+            return acc
+          },
+          { scanned: 0, clean: 0, refused: 0, refusedEntries: [] },
+        )
+      : undefined
 
     const summary: RestoreSummary = {
       results,
@@ -117,6 +145,7 @@ export class RestoreManager {
       successCount: results.filter(r => r.success).length,
       failureCount: results.filter(r => !r.success && !r.skipped).length,
       skippedCount: results.filter(r => r.skipped).length,
+      ...(scanSummary ? { scan: scanSummary } : {}),
     }
 
     this.logger.info(
@@ -168,6 +197,54 @@ export class RestoreManager {
     if (existsSync(dest) && !this.options.overwrite)
       throw new Error(`Destination exists: ${dest} (use --overwrite to replace)`)
 
+    let scan: RestoreScanSummary | undefined
+    if (this.options.scanner) {
+      const entryPath = basename(config.path)
+      const verdict = await this.options.scanner(content, {
+        path: entryPath,
+        backupName: config.name,
+        snapshot,
+      })
+      if (!verdict.clean) {
+        const finding: RestoreScanFinding = {
+          path: entryPath,
+          ...(verdict.signature !== undefined ? { signature: verdict.signature } : {}),
+          ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+        }
+        scan = { scanned: 1, clean: 0, refused: 1, refusedEntries: [finding] }
+        const detail = verdict.signature ?? verdict.reason ?? 'malware detected'
+        if (this.scanPolicy === 'skip') {
+          this.logger.info(`  ↷ refused infected snapshot ${entryPath}: ${detail}`)
+          return {
+            name: config.name,
+            type: BackupType.FILE,
+            snapshot,
+            restoredPath: dest,
+            size: 0,
+            duration: performance.now() - startTime,
+            success: false,
+            skipped: true,
+            error: `Skipped infected snapshot '${entryPath}': ${detail}`,
+            scan,
+          }
+        }
+        const error = `Restore aborted: malware detected in '${entryPath}' (${detail})`
+        this.logger.error(`❌ ${error}`)
+        return {
+          name: config.name,
+          type: BackupType.FILE,
+          snapshot,
+          restoredPath: dest,
+          size: 0,
+          duration: performance.now() - startTime,
+          success: false,
+          error,
+          scan,
+        }
+      }
+      scan = { scanned: 1, clean: 1, refused: 0, refusedEntries: [] }
+    }
+
     await mkdir(dirname(dest), { recursive: true })
     await writeFile(dest, content)
     this.logger.info(`  ✓ restored ${config.name} → ${dest}`)
@@ -180,6 +257,7 @@ export class RestoreManager {
       size: content.length,
       duration: performance.now() - startTime,
       success: true,
+      ...(scan ? { scan } : {}),
     }
   }
 
@@ -194,10 +272,84 @@ export class RestoreManager {
     let bytes = 0
     let written = 0
 
-    await mkdir(destBase, { recursive: true })
-    const realBase = realpathSync(destBase)
+    const scanner = this.options.scanner
+    const policy = this.scanPolicy
+    const scan: RestoreScanSummary | undefined = scanner
+      ? { scanned: 0, clean: 0, refused: 0, refusedEntries: [] }
+      : undefined
 
-    for (const entry of entries) {
+    // In abort mode, scan every entry before touching the filesystem so a
+    // detection anywhere in the archive leaves nothing written on disk.
+    let entriesToWrite = entries
+    if (scanner && scan) {
+      if (policy === 'abort') {
+        for (const entry of entries) {
+          scan.scanned++
+          const verdict = await scanner(entry.content, {
+            path: entry.relativePath,
+            backupName: config.name,
+            snapshot,
+          })
+          if (!verdict.clean) {
+            const finding: RestoreScanFinding = {
+              path: entry.relativePath,
+              ...(verdict.signature !== undefined ? { signature: verdict.signature } : {}),
+              ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+            }
+            scan.refused++
+            scan.refusedEntries.push(finding)
+            const detail = verdict.signature ?? verdict.reason ?? 'malware detected'
+            const error = `Restore aborted: malware detected in '${entry.relativePath}' (${detail})`
+            this.logger.error(`❌ ${error}`)
+            return {
+              name: config.name,
+              type: BackupType.DIRECTORY,
+              snapshot,
+              restoredPath: destBase,
+              size: 0,
+              fileCount: 0,
+              duration: performance.now() - startTime,
+              success: false,
+              error,
+              scan,
+            }
+          }
+          scan.clean++
+        }
+      }
+      else {
+        entriesToWrite = []
+        for (const entry of entries) {
+          scan.scanned++
+          const verdict = await scanner(entry.content, {
+            path: entry.relativePath,
+            backupName: config.name,
+            snapshot,
+          })
+          if (!verdict.clean) {
+            const finding: RestoreScanFinding = {
+              path: entry.relativePath,
+              ...(verdict.signature !== undefined ? { signature: verdict.signature } : {}),
+              ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+            }
+            scan.refused++
+            scan.refusedEntries.push(finding)
+            const detail = verdict.signature ?? verdict.reason ?? 'malware detected'
+            this.logger.info(`  ↷ refused infected entry ${entry.relativePath}: ${detail}`)
+            continue
+          }
+          scan.clean++
+          entriesToWrite.push(entry)
+        }
+      }
+    }
+
+    if (entriesToWrite.length > 0 || !scanner) {
+      await mkdir(destBase, { recursive: true })
+    }
+    const realBase = existsSync(destBase) ? realpathSync(destBase) : resolve(destBase)
+
+    for (const entry of entriesToWrite) {
       const dest = resolveInside(destBase, entry.relativePath)
       if (existsSync(dest) && !this.options.overwrite) {
         this.logger.info(`  ↷ exists, skipping ${dest} (use --overwrite)`)
@@ -235,6 +387,7 @@ export class RestoreManager {
       fileCount: written,
       duration: performance.now() - startTime,
       success: true,
+      ...(scan ? { scan } : {}),
     }
   }
 }

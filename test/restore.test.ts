@@ -6,8 +6,22 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { findLatestSnapshot, parseArchive, resolveInside, RestoreManager } from '../src/restore'
+import { createZavScanner, findLatestSnapshot, parseArchive, resolveInside, RestoreManager } from '../src/restore'
 import { BackupType } from '../src/types'
+
+const EICAR = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+
+function eicarScanner(content: Uint8Array) {
+  const text = Buffer.from(content).toString('utf8')
+  if (text.includes(EICAR)) {
+    return {
+      clean: false,
+      signature: 'Eicar-Test-Signature',
+      reason: 'EICAR test string detected',
+    }
+  }
+  return { clean: true }
+}
 
 let root: string
 let source: string
@@ -281,5 +295,160 @@ describe('restore: errors and helpers', () => {
 
   it('parseArchive rejects a corrupt buffer', () => {
     expect(() => parseArchive(Buffer.from('not an archive at all'))).toThrow('Corrupt archive')
+  })
+})
+
+describe('restore: malware scanning', () => {
+  it('aborts an archive restore by default on EICAR and writes nothing', async () => {
+    const dir = join(source, 'proj')
+    await writeDirSnapshot('proj', [
+      { path: 'clean-before.txt', content: 'safe before' },
+      { path: 'infected/eicar.com', content: EICAR },
+      { path: 'clean-after.txt', content: 'safe after' },
+    ], true)
+
+    const summary = await new RestoreManager(
+      cfg([{ name: 'proj', path: dir }]),
+      { scanner: eicarScanner },
+    ).restore()
+
+    expect(summary.successCount).toBe(0)
+    expect(summary.failureCount).toBe(1)
+    expect(summary.results[0].success).toBe(false)
+    expect(summary.results[0].error).toContain('infected/eicar.com')
+    expect(summary.results[0].scan).toEqual({
+      scanned: 2,
+      clean: 1,
+      refused: 1,
+      refusedEntries: [{
+        path: 'infected/eicar.com',
+        signature: 'Eicar-Test-Signature',
+        reason: 'EICAR test string detected',
+      }],
+    })
+    expect(summary.scan).toEqual(summary.results[0].scan)
+    expect(existsSync(dir)).toBe(false)
+    expect(existsSync(join(dir, 'clean-before.txt'))).toBe(false)
+    expect(existsSync(join(dir, 'infected', 'eicar.com'))).toBe(false)
+    expect(existsSync(join(dir, 'clean-after.txt'))).toBe(false)
+  })
+
+  it('skips EICAR entries in skip mode and restores the clean entries', async () => {
+    const dir = join(source, 'proj')
+    await writeDirSnapshot('proj', [
+      { path: 'clean-a.txt', content: 'alpha' },
+      { path: 'nested/eicar.com', content: EICAR },
+      { path: 'clean-b.txt', content: 'beta' },
+    ], true)
+
+    const summary = await new RestoreManager(
+      cfg([{ name: 'proj', path: dir }]),
+      { scanner: eicarScanner, scanPolicy: 'skip' },
+    ).restore()
+
+    expect(summary.successCount).toBe(1)
+    expect(summary.failureCount).toBe(0)
+    expect(summary.results[0].fileCount).toBe(2)
+    expect(summary.results[0].scan).toEqual({
+      scanned: 3,
+      clean: 2,
+      refused: 1,
+      refusedEntries: [{
+        path: 'nested/eicar.com',
+        signature: 'Eicar-Test-Signature',
+        reason: 'EICAR test string detected',
+      }],
+    })
+    expect(summary.scan).toEqual(summary.results[0].scan)
+    expect(await readFile(join(dir, 'clean-a.txt'), 'utf-8')).toBe('alpha')
+    expect(await readFile(join(dir, 'clean-b.txt'), 'utf-8')).toBe('beta')
+    expect(existsSync(join(dir, 'nested', 'eicar.com'))).toBe(false)
+  })
+
+  it('scans gzipped single-file snapshots after decompression', async () => {
+    const badDest = join(source, 'payload.txt')
+    await writeFileSnapshot('payload', '.txt', EICAR, true)
+
+    const abortSummary = await new RestoreManager(
+      cfg([{ name: 'payload', path: badDest }]),
+      { scanner: eicarScanner },
+    ).restore()
+
+    expect(abortSummary.successCount).toBe(0)
+    expect(abortSummary.failureCount).toBe(1)
+    expect(abortSummary.scan).toEqual({
+      scanned: 1,
+      clean: 0,
+      refused: 1,
+      refusedEntries: [{
+        path: 'payload.txt',
+        signature: 'Eicar-Test-Signature',
+        reason: 'EICAR test string detected',
+      }],
+    })
+    expect(existsSync(badDest)).toBe(false)
+
+    const skipSummary = await new RestoreManager(
+      cfg([{ name: 'payload', path: badDest }]),
+      { scanner: eicarScanner, scanPolicy: 'skip' },
+    ).restore()
+
+    expect(skipSummary.successCount).toBe(0)
+    expect(skipSummary.failureCount).toBe(0)
+    expect(skipSummary.skippedCount).toBe(1)
+    expect(skipSummary.scan?.refused).toBe(1)
+    expect(existsSync(badDest)).toBe(false)
+  })
+
+  it('aborts remaining restore targets on first detection in abort mode', async () => {
+    const first = join(source, 'first.txt')
+    const second = join(source, 'second.txt')
+    await writeFileSnapshot('first', '.txt', EICAR)
+    await writeFileSnapshot('second', '.txt', 'clean file')
+
+    const summary = await new RestoreManager(
+      cfg([
+        { name: 'first', path: first },
+        { name: 'second', path: second },
+      ]),
+      { scanner: eicarScanner },
+    ).restore()
+
+    expect(summary.failureCount).toBe(1)
+    expect(summary.successCount).toBe(0)
+    expect(existsSync(first)).toBe(false)
+    expect(existsSync(second)).toBe(false)
+  })
+
+  it('adapts a ZavEngine-compatible scanner via createZavScanner', async () => {
+    const dest = join(source, 'ok.txt')
+    const bad = join(source, 'bad.txt')
+    await writeFileSnapshot('ok', '.txt', 'clean payload')
+    await writeFileSnapshot('bad', '.txt', EICAR)
+
+    const zavLike = {
+      scanBuffer(bytes: Uint8Array) {
+        return Buffer.from(bytes).toString('utf8').includes(EICAR)
+          ? { verdict: 'infected', signature: 'Eicar-Test-Signature' }
+          : { verdict: 'clean', signature: null }
+      },
+    }
+    const scanner = createZavScanner(zavLike)
+
+    const okSummary = await new RestoreManager(
+      cfg([{ name: 'ok', path: dest }]),
+      { scanner },
+    ).restore()
+    expect(okSummary.successCount).toBe(1)
+    expect(okSummary.scan).toEqual({ scanned: 1, clean: 1, refused: 0, refusedEntries: [] })
+    expect(await readFile(dest, 'utf-8')).toBe('clean payload')
+
+    const badSummary = await new RestoreManager(
+      cfg([{ name: 'bad', path: bad }]),
+      { scanner },
+    ).restore()
+    expect(badSummary.failureCount).toBe(1)
+    expect(badSummary.scan?.refusedEntries[0]?.signature).toBe('Eicar-Test-Signature')
+    expect(existsSync(bad)).toBe(false)
   })
 })

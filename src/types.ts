@@ -217,6 +217,48 @@ export interface UploadResult {
   pruned?: string[]
 }
 
+export interface RestoreScanFinding {
+  /** Entry path inside the archive, or the filename for a single-file snapshot. */
+  path: string
+  /** Matched signature returned by the scanner, if any. */
+  signature?: string
+  /** Optional scanner detail message. */
+  reason?: string
+}
+
+export interface RestoreScanVerdict {
+  clean: boolean
+  signature?: string
+  reason?: string
+}
+
+export interface RestoreScanContext {
+  /** Entry path inside an archive, or the filename for a single-file snapshot. */
+  path: string
+  /** Name of the backup entry being restored. */
+  backupName: string
+  /** Snapshot filename being restored. */
+  snapshot: string
+}
+
+export type RestoreScanner = (
+  content: Uint8Array,
+  context: RestoreScanContext,
+) => RestoreScanVerdict | Promise<RestoreScanVerdict>
+
+export type RestoreScanPolicy = 'abort' | 'skip'
+
+export interface RestoreScanSummary {
+  /** Total number of entries scanned. */
+  scanned: number
+  /** Number of entries that scanned clean. */
+  clean: number
+  /** Number of entries refused by the scanner. */
+  refused: number
+  /** Details for each refused entry. */
+  refusedEntries: RestoreScanFinding[]
+}
+
 export interface RestoreOptions {
   /** Restore only these named backups (default: every file backup in the config). */
   only?: string[]
@@ -228,6 +270,10 @@ export interface RestoreOptions {
   overwrite?: boolean
   /** Enable verbose logging (defaults to the config's `verbose`). */
   verbose?: boolean
+  /** Optional malware scanner invoked after decompression and before writing files. */
+  scanner?: RestoreScanner
+  /** Action on a detection: 'abort' stops the restore and writes nothing (default); 'skip' omits infected entries. */
+  scanPolicy?: RestoreScanPolicy
 }
 
 export interface RestoreResult {
@@ -247,6 +293,8 @@ export interface RestoreResult {
   /** True when the entry was intentionally not restored (e.g. databases). */
   skipped?: boolean
   error?: string
+  /** Scan summary for this entry when a restore scanner is configured. */
+  scan?: RestoreScanSummary
 }
 
 export interface RestoreSummary {
@@ -255,4 +303,6 @@ export interface RestoreSummary {
   successCount: number
   failureCount: number
   skippedCount: number
+  /** Aggregate scan summary across all file/directory restores when a scanner is configured. */
+  scan?: RestoreScanSummary
 }
